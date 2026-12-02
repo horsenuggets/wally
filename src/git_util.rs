@@ -6,6 +6,8 @@
 
 use std::io;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{bail, format_err, Context};
 use git2::build::RepoBuilder;
@@ -190,32 +192,225 @@ pub fn commit_and_push(
     ref_status
 }
 
+fn retry_index_lock<T>(
+    operation: &str,
+    mut action: impl FnMut() -> Result<T, git2::Error>,
+    mut wait: impl FnMut(Duration),
+) -> Result<T, git2::Error> {
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 1;
+
+    loop {
+        match action() {
+            Err(error) if error.code() == git2::ErrorCode::Locked && attempt < ATTEMPTS => {
+                let delay = Duration::from_secs(1 << (attempt - 1));
+                log::warn!(
+                    "The package index is locked while trying to {}. Retrying in {} {} (attempt {} of {}).",
+                    operation,
+                    delay.as_secs(),
+                    if delay.as_secs() == 1 { "second" } else { "seconds" },
+                    attempt + 1,
+                    ATTEMPTS,
+                );
+                wait(delay);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub fn update_index(access_token: Option<String>, repository: &Repository) -> anyhow::Result<()> {
+    update_index_with_wait(access_token, repository, thread::sleep)
+}
+
+fn update_index_with_wait(
+    access_token: Option<String>,
+    repository: &Repository,
+    mut wait: impl FnMut(Duration),
+) -> anyhow::Result<()> {
     let git_config = git2::Config::open_default()?;
 
-    let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(make_credentials_callback(access_token, &git_config));
+    retry_index_lock(
+        "fetch updates",
+        || {
+            let mut callbacks = RemoteCallbacks::new();
+            callbacks.credentials(make_credentials_callback(access_token.clone(), &git_config));
 
-    let mut fetch_options = FetchOptions::new();
-    fetch_options.remote_callbacks(callbacks);
+            let mut fetch_options = FetchOptions::new();
+            fetch_options.remote_callbacks(callbacks);
 
-    repository
-        .find_remote("origin")?
-        .fetch(&["main"], Some(&mut fetch_options), None)
-        .with_context(|| format!("could not fetch Git repository"))?;
-
-    let mut options = git2::build::CheckoutBuilder::new();
-    options.force();
+            repository
+                .find_remote("origin")?
+                .fetch(&["main"], Some(&mut fetch_options), None)
+        },
+        &mut wait,
+    )
+    .with_context(|| format!("could not fetch Git repository"))?;
 
     // "git reset --hard" to the latest commit in the remote repo
-    let commit = repository.find_reference("FETCH_HEAD")?.peel_to_commit()?;
-    repository
-        .reset(
-            &commit.into_object(),
-            git2::ResetType::Hard,
-            Some(&mut options),
-        )
-        .with_context(|| format!("could not reset git repo to fetch_head"))?;
+    retry_index_lock(
+        "reset to the fetched commit",
+        || {
+            let mut options = git2::build::CheckoutBuilder::new();
+            options.force();
+            let commit = repository.find_reference("FETCH_HEAD")?.peel_to_commit()?;
+            repository.reset(
+                &commit.into_object(),
+                git2::ResetType::Hard,
+                Some(&mut options),
+            )
+        },
+        &mut wait,
+    )
+    .with_context(|| format!("could not reset git repo to fetch_head"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{Error, ErrorClass, ErrorCode};
+
+    fn locked_error(message: &str) -> Error {
+        Error::new(ErrorCode::Locked, ErrorClass::Index, message)
+    }
+
+    #[test]
+    fn retries_index_locks_until_success() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result = retry_index_lock(
+            "reset",
+            || {
+                attempts += 1;
+                if attempts < 5 {
+                    Err(locked_error("held index lock"))
+                } else {
+                    Ok("updated")
+                }
+            },
+            |delay| delays.push(delay.as_secs()),
+        );
+
+        assert_eq!(result.unwrap(), "updated");
+        assert_eq!(attempts, 5);
+        assert_eq!(delays, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn returns_final_lock_error_when_attempts_are_exhausted() {
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        let result: Result<(), Error> = retry_index_lock(
+            "reset",
+            || {
+                attempts += 1;
+                Err(locked_error(&format!("lock error {}", attempts)))
+            },
+            |delay| delays.push(delay.as_secs()),
+        );
+
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Locked);
+        assert_eq!(error.class(), ErrorClass::Index);
+        assert_eq!(error.message(), "lock error 5");
+        assert_eq!(attempts, 5);
+        assert_eq!(delays, [1, 2, 4, 8]);
+    }
+
+    #[test]
+    fn does_not_wait_on_immediate_success() {
+        let result = retry_index_lock("fetch", || Ok(42), |_| panic!("Unexpected wait."));
+        assert_eq!(result.unwrap(), 42);
+    }
+
+    #[test]
+    fn does_not_retry_unrelated_errors() {
+        let mut attempts = 0;
+        let result: Result<(), Error> = retry_index_lock(
+            "fetch",
+            || {
+                attempts += 1;
+                Err(Error::new(
+                    ErrorCode::Auth,
+                    ErrorClass::Net,
+                    "authentication failed",
+                ))
+            },
+            |_| panic!("Unexpected wait."),
+        );
+
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Auth);
+        assert_eq!(error.message(), "authentication failed");
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn handles_index_lock_contention_without_removing_locks() {
+        let directory = tempfile::tempdir().unwrap();
+        let remote_path = directory.path().join("remote");
+        fs_err::create_dir(&remote_path).unwrap();
+        fs_err::write(remote_path.join("package"), "original").unwrap();
+        init_test_repo(&remote_path).unwrap();
+        let remote = Repository::open(&remote_path).unwrap();
+        let checkout = Repository::clone(
+            remote_path.to_str().unwrap(),
+            directory.path().join("checkout"),
+        )
+        .unwrap();
+
+        fs_err::write(remote_path.join("package"), "updated").unwrap();
+        let mut index = remote.index().unwrap();
+        index.add_path(Path::new("package")).unwrap();
+        index.write().unwrap();
+        let tree = remote.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = remote.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("Test", "test@example.com").unwrap();
+        let expected = remote
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "Update package",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+
+        let lock_path = checkout.path().join("index.lock");
+        let lock = fs_err::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        let mut delays = Vec::new();
+        let error = update_index_with_wait(None, &checkout, |delay| delays.push(delay.as_secs()))
+            .unwrap_err();
+        assert_eq!(delays, [1, 2, 4, 8]);
+        assert_eq!(error.to_string(), "could not reset git repo to fetch_head");
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().code(),
+            ErrorCode::Locked
+        );
+        assert!(lock_path.exists());
+
+        let mut lock = Some(lock);
+        delays.clear();
+        update_index_with_wait(None, &checkout, |delay| {
+            delays.push(delay.as_secs());
+            drop(lock.take().expect("The index should retry only once."));
+            fs_err::remove_file(&lock_path).unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(delays, [1]);
+        assert_eq!(checkout.head().unwrap().target(), Some(expected));
+        assert_eq!(
+            fs_err::read_to_string(checkout.workdir().unwrap().join("package")).unwrap(),
+            "updated"
+        );
+    }
 }

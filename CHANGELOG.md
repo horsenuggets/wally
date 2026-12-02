@@ -7,6 +7,12 @@
 [#119]: https://github.com/UpliftGames/wally/pull/119
 [#214]: https://github.com/UpliftGames/wally/pull/214
 
+## `0.3.2-horse.6.4`
+* Retried transient Git lock failures while fetching or resetting the shared package index,
+  allowing concurrent installations to recover without deleting lock files.
+* Bounded each operation to five attempts with exponential delays and clear retry warnings,
+  while preserving the final error and immediately returning unrelated failures.
+
 ## `0.3.2-horse.6.3`
 * Styled package-index locations and package counts with the shared CLI palette.
 * Printed installation and local-mirror progress as sentences while preserving watcher
